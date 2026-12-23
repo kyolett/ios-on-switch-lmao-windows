@@ -127,7 +127,7 @@ jobs:
           done
           chmod -R u+w "$dist"
           # The project's own check: the catalog parses, and every file it lists is here with the right SHA-256.
-          tool="$(bazel cquery "${flags[@]}" //install/catalog:switch_catalog_tool)"
+          tool="$(bazel cquery "${flags[@]}" //install/catalog:switch_catalog_tool | grep -v -- -exec/ | sed -n 1p)"
           "$tool" --merge "$dist/assets/catalog.json" --assets-dir "$dist/assets" \
             --require-role boot --require-role overlay --require-role bootstrap --require-role gpu \
             --require-role seed --out "$RUNNER_TEMP/checked.json"
