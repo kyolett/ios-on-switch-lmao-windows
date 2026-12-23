@@ -1,0 +1,205 @@
+# Builds the Windows installer of ios-on-switch-lmao on GitHub's free hosted Mac. No Mac of your own is involved.
+#
+# The source is the project author's unmerged installer branch (pull request #2), pinned by commit. What comes out is
+# that project's own compiled code. iPadOS itself is never uploaded: your PC downloads it from Apple when you install.
+name: Build Windows installer
+on:
+  workflow_dispatch:
+    inputs:
+      ios:
+        description: iPadOS version (ios17 = 17.7.11, ios27 = 27.2)
+        type: choice
+        options: [ios17, ios27]
+        default: ios17
+permissions:
+  contents: read
+  actions: write # deletes this repository's superseded build caches
+concurrency:
+  group: windows-installer
+env:
+  UPSTREAM: brunostjohn/ios-on-switch-lmao
+  UPSTREAM_COMMIT: 32ca5a7599d3ec8a2df9c5962ede2997cee22dac
+jobs:
+  # GitHub stops any job after 6 hours, and a first build can need longer. Each part stops itself in time, saves what
+  # it compiled, and the next part carries on from there. Parts left over once the build is finished end in seconds.
+  build:
+    name: Build, part ${{ matrix.part }} of 4
+    runs-on: xcode-27
+    timeout-minutes: 360
+    strategy:
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - name: See whether an earlier part finished the build
+        id: earlier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          names="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name')"
+          if grep -qx mac-build <<<"$names"; then
+            echo "Already built by an earlier part."
+            echo "done=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "done=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.earlier.outputs.done == 'false'
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ env.UPSTREAM_COMMIT }}
+          persist-credentials: false
+      - if: steps.earlier.outputs.done == 'false'
+        uses: actions/checkout@v7.0.1
+        with:
+          path: kit
+          persist-credentials: false
+      - name: Apply this repository's fixes
+        if: steps.earlier.outputs.done == 'false'
+        run: |
+          git apply --verbose kit/patches/*.patch
+          rm -rf kit
+      # The build's asset compiler needs the iOS simulator runtime, so only the other platforms' go.
+      - name: Free disk space
+        if: steps.earlier.outputs.done == 'false'
+        continue-on-error: true
+        run: |
+          df -h /System/Volumes/Data
+          xcrun simctl runtime list -j | python3 -c '
+          import json, sys
+          for key, runtime in json.load(sys.stdin).items():
+              if "iphonesimulator" not in runtime.get("platformIdentifier", "iphonesimulator"):
+                  print(runtime.get("identifier", key))
+          ' | while read -r id; do xcrun simctl runtime delete "$id" || true; done
+          sleep 30
+          df -h /System/Volumes/Data
+      - if: steps.earlier.outputs.done == 'false'
+        uses: ./.github/actions/bazel
+        with:
+          cache: windows-${{ inputs.ios }}
+          upload: "false"
+      - name: Build
+        id: build
+        if: steps.earlier.outputs.done == 'false'
+        env:
+          IOS: ${{ inputs.ios }}
+          BUDGET_MINUTES: "280"
+        run: |
+          cat > "$RUNNER_TEMP/build.py" <<'PY'
+          import os, signal, subprocess, sys
+
+          command = [
+              'bazel', 'build', '--config=release', '--config=' + os.environ['IOS'],
+              '//release:installer_kind_assets',
+              '//install/installer:desktop_windows_x86_64',
+              '//install/catalog:switch_catalog_tool',
+          ]
+          process = subprocess.Popen(command)
+          try:
+              code = process.wait(timeout=60 * float(os.environ['BUDGET_MINUTES']))
+          except subprocess.TimeoutExpired:
+              print('::notice::Out of time for this part. The next part carries on from here.', flush=True)
+              process.send_signal(signal.SIGINT)
+              try:
+                  process.wait(timeout=300)
+              except subprocess.TimeoutExpired:
+                  process.kill()
+              code = None
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('finished={}\n'.format('true' if code == 0 else 'false'))
+          sys.exit(code or 0)
+          PY
+          python3 "$RUNNER_TEMP/build.py"
+      - name: Collect
+        id: collect
+        if: steps.build.outputs.finished == 'true'
+        env:
+          IOS: ${{ inputs.ios }}
+        run: |
+          dist="$RUNNER_TEMP/dist"
+          mkdir -p "$dist/assets"
+          flags=(--config=release "--config=$IOS" --output=files)
+          exe="$(bazel cquery "${flags[@]}" //install/installer:desktop_windows_x86_64)"
+          cp -L "$exe" "$dist/switch-ios-installer.exe"
+          bazel cquery "${flags[@]}" //release:installer_kind_assets | while read -r file; do
+            cp -L "$file" "$dist/assets/$(basename "$file")"
+          done
+          chmod -R u+w "$dist"
+          # The project's own check: the catalog parses, and every file it lists is here with the right SHA-256.
+          tool="$(bazel cquery "${flags[@]}" //install/catalog:switch_catalog_tool)"
+          "$tool" --merge "$dist/assets/catalog.json" --assets-dir "$dist/assets" \
+            --require-role boot --require-role overlay --require-role bootstrap --require-role gpu \
+            --require-role seed --out "$RUNNER_TEMP/checked.json"
+          find "$dist" -type f -exec ls -lh {} +
+      - if: steps.build.outputs.finished == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: mac-build
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 7
+      # After a failure too, so a rerun doesn't start from nothing.
+      - if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
+        uses: ./.github/actions/bazel-save
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          cache: windows-${{ inputs.ios }}-part${{ matrix.part }}
+      - name: Say how to continue
+        if: matrix.part == 4 && steps.build.outcome == 'success' && steps.build.outputs.finished == 'false'
+        run: |
+          echo "::error::Four parts weren't enough. Run this workflow again: it carries on from the saved cache."
+          exit 1
+  package:
+    name: Test on Windows and package
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          path: kit
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: mac-build
+          path: out
+      - name: Run the installer on Windows, read-only
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $exe = (Resolve-Path 'out/switch-ios-installer.exe').Path
+          $catalog = (Resolve-Path 'out/assets/catalog.json').Path
+          # Piped, because PowerShell doesn't wait for a windowed program otherwise.
+          foreach ($command in @(
+              @('version', '--json'),
+              @('builds', 'list', '--catalog', $catalog, '--json'),
+              @('cards', 'list', '--json')
+            )) {
+            $text = & $exe @command | Out-String
+            Write-Output $text
+            if ($LASTEXITCODE -ne 0) { throw "'$command' ended with $LASTEXITCODE" }
+            if (-not ($text | ConvertFrom-Json).ok) { throw "'$command' reported a failure" }
+          }
+      - name: Add the launcher and checksums
+        run: |
+          Copy-Item kit/launcher/* out/
+          $root = (Resolve-Path out).Path
+          $lines = Get-ChildItem $root -Recurse -File | ForEach-Object {
+            $name = $_.FullName.Substring($root.Length + 1).Replace('\', '/')
+            (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower() + '  ' + $name
+          }
+          Set-Content -Path (Join-Path $root 'SHA256SUMS') -Value $lines -Encoding ascii
+      - name: Check the package with its own launcher
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File out/Start-Installer.ps1 -VerifyOnly
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: switch-ios-windows-${{ inputs.ios }}
+          path: out
+          if-no-files-found: error
+          retention-days: 30

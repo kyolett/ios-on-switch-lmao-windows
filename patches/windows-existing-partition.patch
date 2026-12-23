@@ -1,0 +1,108 @@
+diff --git a/install/session/src/live.rs b/install/session/src/live.rs
+index 6195f02a6..92b5e8550 100644
+--- a/install/session/src/live.rs
++++ b/install/session/src/live.rs
+@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
+ use std::sync::{Arc, Mutex};
+ use std::time::Instant;
+ 
++use switch_card::{Card, Device, Role as CardRole, SECTOR, StreamDevice};
+ use switch_catalog::{Catalog, Role};
+ use switch_disk::{Bus, Disk, OpenOptions as DiskOpenOptions};
+ use switch_engine::{
+@@ -194,7 +195,7 @@ pub fn probe_disk_card(disk: &Disk) -> CardOption {
+     let has_hekate = mounted_probe.has_hekate;
+     let mount_point = mounted_probe.mount_point.as_ref().map(|p| p.display().to_string());
+ 
+-    let slot = detect_slot_from_disk(disk);
++    let slot = read_slot(disk).unwrap_or_else(|| detect_slot_from_disk(disk));
+     let scheme = format!("{} · {}", bus_label(&disk.bus), partition_summary(disk));
+     let layout_summary = match disk.mounted().next() {
+         Some(vol) => format!("{} at {}", vol.file_system, vol.mount_point.display()),
+@@ -411,13 +412,53 @@ pub fn verify_card_or_image(path: &Path, is_image: bool) -> Result<VerifyReport,
+     Ok(report)
+ }
+ 
++/// The slot an install without a chosen partition would take, from the card's own GPT.
++///
++/// hekate's cards have a hybrid MBR, which Windows treats as a plain MBR disk: its layout has no partition names, so
++/// detect_slot_from_disk finds nothing there. Reading the disk needs elevation; `None` without it.
++fn read_slot(disk: &Disk) -> Option<SlotStatus> {
++    if !cfg!(windows) {
++        return None;
++    }
++    let file = std::fs::File::open(&disk.path).ok()?;
++    let sectors = disk.size / u64::from(disk.logical_sector.max(1));
++    let mut device = StreamDevice::new(file, disk.logical_sector, sectors, |_| Ok(()));
++    slot_on_card(&mut device)
++}
++
++/// `None` when the card has no readable GPT. More than one equal candidate is no slot: picking one could erase the
++/// wrong partition.
++fn slot_on_card<D: Device>(device: &mut D) -> Option<SlotStatus> {
++    let card = Card::open(device).ok()?;
++    let Ok(target) = card.target(None) else {
++        return Some(SlotStatus::None);
++    };
++    let size_bytes = target.sectors.saturating_mul(SECTOR as u64);
++    let partition_index = target.index;
++    Some(match target.role {
++        CardRole::Setup => SlotStatus::ExistingSetup {
++            size_bytes,
++            partition_index,
++        },
++        CardRole::Root => SlotStatus::ExistingIos {
++            size_bytes,
++            partition_index,
++        },
++        CardRole::Fresh => SlotStatus::FreshCandidate {
++            name: card.entries()[target.index as usize].name(),
++            size_bytes,
++            partition_index,
++        },
++    })
++}
++
+ fn detect_slot_from_disk(disk: &Disk) -> SlotStatus {
+     for part in &disk.partitions {
+         let lower = part.name.to_ascii_lowercase();
+         if lower == "ios-setup" {
+             return SlotStatus::ExistingSetup {
+                 size_bytes: part.size,
+-                partition_index: part.number,
++                partition_index: gpt_index(part.number),
+             };
+         }
+     }
+@@ -426,23 +467,28 @@ fn detect_slot_from_disk(disk: &Disk) -> SlotStatus {
+         if lower == "ios" {
+             return SlotStatus::ExistingIos {
+                 size_bytes: part.size,
+-                partition_index: part.number,
++                partition_index: gpt_index(part.number),
+             };
+         }
+     }
+     for part in &disk.partitions {
+         let lower = part.name.to_ascii_lowercase();
+-        if lower.contains("switchroot") || lower == "userdata" {
++        if lower.contains("switchroot") || matches!(lower.as_str(), "userdata" | "l4t" | "uda") {
+             return SlotStatus::FreshCandidate {
+                 name: part.name.clone(),
+                 size_bytes: part.size,
+-                partition_index: part.number,
++                partition_index: gpt_index(part.number),
+             };
+         }
+     }
+     SlotStatus::None
+ }
+ 
++/// The engine's GPT index counts from 0, the numbers operating systems give partitions from 1.
++fn gpt_index(number: u32) -> u32 {
++    number.saturating_sub(1)
++}
++
+ fn bus_label(bus: &Bus) -> &'static str {
+     match bus {
+         Bus::Sd => "SD",
